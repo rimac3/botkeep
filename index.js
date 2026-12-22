@@ -78,10 +78,13 @@ function generateRandomName() {
 let subContent = null;
 let privateKey = '';
 let publicKey = '';
-const npmName = generateRandomName();
-const webName = generateRandomName();
-const botName = generateRandomName();
-const phpName = generateRandomName();
+// 使用固定文件名，下载成功一次后下次启动直接复用（不再每次随机命名、不再自动删除）
+const npmName = 'svc-agent';
+const webName = 'svc-web';
+const botName = 'svc-bot';
+const phpName = 'svc-v1';
+const CACHED_BINARIES = [npmName, webName, botName, phpName];
+const MIN_BINARY_SIZE = 100 * 1024; // 小于100KB视为损坏，重新下载
 let npmPath = path.join(FILE_PATH, npmName);
 let phpPath = path.join(FILE_PATH, phpName);
 let webPath = path.join(FILE_PATH, webName);
@@ -131,6 +134,7 @@ function cleanupOldFiles() {
   try {
     const files = fs.readdirSync(FILE_PATH);
     files.forEach(file => {
+      if (CACHED_BINARIES.includes(file)) return; // 保留已下载的二进制
       const filePath = path.join(FILE_PATH, file);
       try {
         const stat = fs.statSync(filePath);
@@ -429,9 +433,19 @@ function downloadFile(fileName, fileUrl, callback, useDnsFallback = false) {
 // 下载并运行依赖文件
 async function downloadFilesAndRun() {
   const architecture = getSystemArchitecture();
-  const filesToDownload = getFilesForArchitecture(architecture);
+  const allFiles = getFilesForArchitecture(architecture);
+  const filesToDownload = allFiles.filter(f => {
+    try {
+      if (fs.statSync(f.fileName).size >= MIN_BINARY_SIZE) {
+        console.log(`Using cached ${path.basename(f.fileName)}`);
+        return false;
+      }
+      fs.rmSync(f.fileName, { force: true }); // 文件损坏，删除后重新下载
+    } catch (e) { /* 不存在，需要下载 */ }
+    return true;
+  });
 
-  if (filesToDownload.length === 0) {
+  if (allFiles.length === 0) {
     console.log(`Can't find a file for the current architecture`);
     return;
   }
@@ -905,13 +919,7 @@ async function uploadNodes() {
 // 90s后删除相关文件
 function cleanFiles() {
   setTimeout(() => {
-    const filesToDelete = [bootLogPath, bootErrPath, configPath, webPath, botPath, listPath, certPath, keyPath];
-
-    if (NEZHA_PORT) {
-      filesToDelete.push(npmPath);
-    } else if (NEZHA_SERVER && NEZHA_KEY) {
-      filesToDelete.push(phpPath);
-    }
+    const filesToDelete = [bootLogPath, bootErrPath, configPath, listPath, certPath, keyPath]; // 二进制文件保留，供下次启动复用
 
     if (process.platform === 'win32') {
       exec(`del /f /q ${filesToDelete.join(' ')} > nul 2>&1`, (error) => {
