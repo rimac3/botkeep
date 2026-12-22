@@ -9,6 +9,7 @@ const crypto = require('crypto');
 const { promisify } = require('util');
 const { exec: execCommand, execSync } = require('child_process');
 const exec = promisify(execCommand);
+const dns = require('dns');
 const UPLOAD_URL = process.env.UPLOAD_URL || '';      // 节点或订阅自动上传地址,需填写部署Merge-sub项目后的首页地址,例如：https://merge.xxx.com
 const PROJECT_URL = process.env.PROJECT_URL || '';    // 需要上传订阅或保活时需填写项目分配的url,例如：https://google.com
 const AUTO_ACCESS = process.env.AUTO_ACCESS || false; // false关闭自动保活，true开启,需同时填写PROJECT_URL变量
@@ -355,7 +356,19 @@ function getSystemArchitecture() {
 }
 
 // 下载对应系统架构的依赖文件
-function downloadFile(fileName, fileUrl, callback) {
+// 系统DNS临时失败(EAI_AGAIN)时，改用公共DNS直接解析
+const fallbackResolver = new dns.Resolver();
+try { fallbackResolver.setServers(['1.1.1.1', '8.8.8.8', '223.5.5.5']); } catch (e) { }
+function fallbackLookup(hostname, options, cb) {
+  if (typeof options === 'function') { cb = options; options = {}; }
+  fallbackResolver.resolve4(hostname, (err, addrs) => {
+    if (err || !addrs || addrs.length === 0) return cb(err || new Error('no address for ' + hostname));
+    if (options && options.all) return cb(null, addrs.map(a => ({ address: a, family: 4 })));
+    cb(null, addrs[0], 4);
+  });
+}
+
+function downloadFile(fileName, fileUrl, callback, useDnsFallback = false) {
   const filePath = fileName;
   const tempFilePath = `${filePath}.download`;
 
@@ -369,6 +382,8 @@ function downloadFile(fileName, fileUrl, callback) {
     method: 'get',
     url: fileUrl,
     responseType: 'stream',
+    timeout: 60000,
+    ...(useDnsFallback ? { lookup: fallbackLookup } : {}),
   })
     .then(response => {
       response.data.pipe(writer);
@@ -421,28 +436,36 @@ async function downloadFilesAndRun() {
     return;
   }
 
-  const downloadPromises = filesToDownload.map(fileInfo => {
-    return new Promise((resolve, reject) => {
-      const tryDownload = (urlIndex) => {
-        downloadFile(fileInfo.fileName, fileInfo.fileUrls[urlIndex], (err, filePath) => {
-          if (!err) {
-            resolve(filePath);
-            return;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const MAX_DOWNLOAD_ROUNDS = 4;
+
+  const downloadWithRetry = async (fileInfo) => {
+    let lastErr;
+    for (let round = 1; round <= MAX_DOWNLOAD_ROUNDS; round++) {
+      for (let urlIndex = 0; urlIndex < fileInfo.fileUrls.length; urlIndex++) {
+        // 先用系统DNS，失败再用公共DNS
+        for (const useFallback of [false, true]) {
+          try {
+            return await new Promise((resolve, reject) => {
+              downloadFile(fileInfo.fileName, fileInfo.fileUrls[urlIndex], (err, filePath) => {
+                err ? reject(err) : resolve(filePath);
+              }, useFallback);
+            });
+          } catch (err) {
+            lastErr = err;
           }
+        }
+      }
+      if (round < MAX_DOWNLOAD_ROUNDS) {
+        const wait = round * 5000;
+        console.log(`Download ${path.basename(fileInfo.fileName)} failed, retry round ${round + 1}/${MAX_DOWNLOAD_ROUNDS} in ${wait / 1000}s`);
+        await sleep(wait);
+      }
+    }
+    throw lastErr;
+  };
 
-          if (urlIndex + 1 < fileInfo.fileUrls.length) {
-            console.log(`Retrying ${path.basename(fileInfo.fileName)} from backup source`);
-            tryDownload(urlIndex + 1);
-            return;
-          }
-
-          reject(err);
-        });
-      };
-
-      tryDownload(0);
-    });
-  });
+  const downloadPromises = filesToDownload.map(downloadWithRetry);
 
   try {
     await Promise.all(downloadPromises);
@@ -693,6 +716,11 @@ async function extractDomains() {
   if (ARGO_AUTH && ARGO_DOMAIN) {
     console.log('ARGO_DOMAIN:', ARGO_DOMAIN);
     await generateLinks(ARGO_DOMAIN);
+    return;
+  }
+
+  if (!fs.existsSync(botPath)) {
+    console.error('cloudflared binary was not downloaded (network/DNS problem, see "Download ... failed" above). Quick tunnel cannot start; restart later.');
     return;
   }
 
