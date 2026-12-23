@@ -31,6 +31,7 @@ const CFPORT = process.env.CFPORT || 443;                   // 节点优选域�
 const NAME = process.env.NAME || '';                        // 节点名称
 const CHAT_ID = process.env.CHAT_ID || '';                  // Telegram chat_id  两个变量不全不推送节点到TG 
 const BOT_TOKEN = process.env.BOT_TOKEN || '';              // Telegram bot_token 两个变量不全不推送节点到TG 
+const WATCHDOG_INTERVAL_MIN = Number(process.env.WATCHDOG_INTERVAL || 5); // 看门狗检查间隔(分钟)，0关闭
 const SHOW_LOG = !['false', 'disable', 'no'].includes((process.env.SHOW_LOG || 'true').toLowerCase()); // 是否显示日志输出，true/yes显示，false/disable/no屏蔽，默认显示
 
 // 控制日志输出
@@ -431,7 +432,7 @@ function downloadFile(fileName, fileUrl, callback, useDnsFallback = false) {
 }
 
 // 下载并运行依赖文件
-async function downloadFilesAndRun() {
+async function downloadFilesAndRun(skipNezha = false) {
   const architecture = getSystemArchitecture();
   const allFiles = getFilesForArchitecture(architecture);
   const filesToDownload = allFiles.filter(f => {
@@ -505,7 +506,9 @@ async function downloadFilesAndRun() {
   authorizeFiles(filesToAuthorize);
 
   // 运行ne-zha
-  if (NEZHA_SERVER && NEZHA_KEY) {
+  if (skipNezha) {
+    // 看门狗重启时哪吒保持运行，不重复启动
+  } else if (NEZHA_SERVER && NEZHA_KEY) {
     if (!NEZHA_PORT) {
       const port = NEZHA_SERVER.includes(':') ? NEZHA_SERVER.split(':').pop() : '';
       const tlsPorts = new Set(['443', '8443', '2096', '2087', '2083', '2053']);
@@ -679,15 +682,7 @@ async function waitForQuickTunnelLog(timeoutMs = 40000) {
 }
 
 async function killBotProcess() {
-  try {
-    if (process.platform === 'win32') {
-      await exec(`taskkill /f /im ${botName}.exe > nul 2>&1`);
-    } else {
-      await exec(`pkill -f "[${botName.charAt(0)}]${botName.substring(1)}" > /dev/null 2>&1`);
-    }
-  } catch (error) {
-    // 忽略输出
-  }
+  await killProcessByName(botName);
 }
 
 // 每次重试换一种连接方式：http2(自动IP) -> http2(仅IPv4) -> quic(仅IPv4)
@@ -724,15 +719,18 @@ async function printQuickTunnelDiagnostics() {
 }
 
 const MAX_QUICK_TUNNEL_ATTEMPTS = 3;
+let currentArgoDomain = '';
 
 // 获取临时隧道domain
 async function extractDomains() {
   if (ARGO_AUTH && ARGO_DOMAIN) {
     console.log('ARGO_DOMAIN:', ARGO_DOMAIN);
+    currentArgoDomain = ARGO_DOMAIN;
     await generateLinks(ARGO_DOMAIN);
     return;
   }
 
+  if (!ARGO_AUTH || !ARGO_DOMAIN) currentArgoDomain = '';
   if (!fs.existsSync(botPath)) {
     console.error('cloudflared binary was not downloaded (network/DNS problem, see "Download ... failed" above). Quick tunnel cannot start; restart later.');
     return;
@@ -743,6 +741,7 @@ async function extractDomains() {
     const domain = parseQuickTunnelDomain(content);
     if (domain) {
       console.log('ArgoDomain:', domain);
+      currentArgoDomain = domain;
       await generateLinks(domain);
       return;
     }
@@ -983,23 +982,124 @@ async function AddVisitTask() {
 }
 
 // 主运行逻辑
+// 生成运行所需的密钥、证书和配置文件
+async function prepareConfig() {
+  // 生成 Reality 密钥对 (仅当 REALITY_PORT 开启才生成)
+  if (isValidPort(REALITY_PORT)) {
+    generateOrLoadKeyPair();
+  }
+
+  // 生成 TLS 证书 (用于 Hysteria2)
+  if (isValidPort(HY2_PORT)) {
+    ensureTlsCertificates(certPath, keyPath);
+  }
+
+  await generateConfig();
+}
+
+// ---------------- 看门狗 ----------------
+// 通过 /proc 查找进程，不依赖 pgrep/pkill。无法读取 /proc 时返回 null
+function findPids(name) {
+  try {
+    const pids = [];
+    for (const d of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(d) || Number(d) === process.pid) continue;
+      try {
+        const cmd = fs.readFileSync(`/proc/${d}/cmdline`, 'utf8');
+        if (cmd.includes(name)) pids.push(Number(d));
+      } catch (e) { /* 进程已退出 */ }
+    }
+    return pids;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function isProcessAlive(name) {
+  const pids = findPids(name);
+  if (pids === null) return true; // 无法判断时当作存活，避免误重启
+  return pids.length > 0;
+}
+
+async function killProcessByName(name) {
+  const pids = findPids(name);
+  if (pids === null) {
+    try { await exec(`pkill -f "[${name.charAt(0)}]${name.substring(1)}" > /dev/null 2>&1`); } catch (e) { }
+    return;
+  }
+  pids.forEach((pid) => { try { process.kill(pid, 'SIGKILL'); } catch (e) { } });
+}
+
+// 检查隧道能否从公网访问。返回 true=正常, false=异常, null=无法判断(本机DNS/网络问题)
+async function checkTunnelReachable(domain) {
+  try {
+    const res = await axios.get(`https://${domain}/`, { timeout: 10000, validateStatus: () => true });
+    // 530/1033等为 Cloudflare 报告隧道离线；502/504 表示隧道在但源站(xray)不通
+    return res.status < 520 && res.status !== 502 && res.status !== 504;
+  } catch (e) {
+    if (['EAI_AGAIN', 'ENOTFOUND'].includes(e.code)) return null;
+    return false;
+  }
+}
+
+let watchdogBusy = false;
+async function restartAll(reason) {
+  console.log(`[watchdog] ${reason}, restarting web and tunnel`);
+  await killProcessByName(webName);
+  await killProcessByName(botName);
+  await new Promise((r) => setTimeout(r, 3000));
+  fs.rmSync(bootLogPath, { force: true });
+  await prepareConfig();
+  await downloadFilesAndRun(true);   // 二进制已缓存则直接复用；哪吒不重复启动
+  await extractDomains();            // 临时隧道会得到新域名并刷新订阅
+  if (currentArgoDomain) console.log(`[watchdog] tunnel recovered: ${currentArgoDomain}`);
+  else console.error('[watchdog] recovery failed, will retry at next check');
+}
+
+async function watchdogTick() {
+  if (watchdogBusy) return;
+  watchdogBusy = true;
+  try {
+    const webAlive = await isProcessAlive(webName);
+    const botAlive = await isProcessAlive(botName);
+    if (!webAlive || !botAlive) {
+      await restartAll(`process down (web=${webAlive}, tunnel=${botAlive})`);
+      return;
+    }
+    if (!currentArgoDomain) {
+      await restartAll('no tunnel domain yet');
+      return;
+    }
+    let ok = await checkTunnelReachable(currentArgoDomain);
+    if (ok === false) {
+      await new Promise((r) => setTimeout(r, 20000)); // 复查一次，排除偶发抖动
+      ok = await checkTunnelReachable(currentArgoDomain);
+    }
+    if (ok === false) {
+      await restartAll(`tunnel ${currentArgoDomain} unreachable`);
+    } else if (ok === null) {
+      console.log('[watchdog] DNS error on this host, check skipped');
+    }
+  } catch (err) {
+    console.error('[watchdog] error:', err && err.message ? err.message : err);
+  } finally {
+    watchdogBusy = false;
+  }
+}
+
+function startWatchdog() {
+  if (!(WATCHDOG_INTERVAL_MIN > 0)) return;
+  console.log(`[watchdog] enabled, checking every ${WATCHDOG_INTERVAL_MIN} min`);
+  setInterval(watchdogTick, WATCHDOG_INTERVAL_MIN * 60 * 1000);
+}
+
 async function startserver() {
   try {
     cleanupOldFiles();
     argoType();
     deleteNodes();
 
-    // 生成 Reality 密钥对 (仅当 REALITY_PORT 开启才生成)
-    if (isValidPort(REALITY_PORT)) {
-      generateOrLoadKeyPair();
-    }
-
-    // 生成 TLS 证书 (用于 Hysteria2)
-    if (isValidPort(HY2_PORT)) {
-      ensureTlsCertificates(certPath, keyPath);
-    }
-
-    await generateConfig();
+    await prepareConfig();
     await downloadFilesAndRun();
     await extractDomains();
     await sendTelegram();
@@ -1009,6 +1109,7 @@ async function startserver() {
   } finally {
     // 等隧道流程结束后再开始90秒清理计时，避免清理时把日志文件删掉
     cleanFiles();
+    startWatchdog();
   }
 }
 startserver().catch(error => {
