@@ -598,7 +598,7 @@ uuid: ${UUID}`;
     } else if (ARGO_AUTH.match(/TunnelSecret/)) {
       args = `tunnel --edge-ip-version auto --config "${path.resolve(FILE_PATH, 'tunnel.yml')}" run`;
     } else {
-      args = `tunnel --edge-ip-version auto --no-autoupdate --protocol http2 --logfile "${path.resolve(bootLogPath)}" --loglevel info --url http://localhost:${ARGO_PORT}`;
+      args = quickTunnelArgs();
     }
 
     try {
@@ -687,7 +687,8 @@ async function waitForQuickTunnelLog(timeoutMs = 40000) {
     try {
       if (fs.existsSync(bootLogPath)) {
         const content = fs.readFileSync(bootLogPath, 'utf-8');
-        if (parseQuickTunnelDomain(content)) return content;
+        // cloudflared 先打印域名，之后才连接 Cloudflare 边缘；出现 Registered tunnel connection 才代表隧道真正可用
+        if (parseQuickTunnelDomain(content) && /Registered tunnel connection/i.test(content)) return content;
       }
     } catch (error) {
       // 日志文件可能仍在创建中
@@ -702,13 +703,14 @@ async function killBotProcess() {
 }
 
 // 每次重试换一种连接方式：http2(自动IP) -> http2(仅IPv4) -> quic(仅IPv4)
-function quickTunnelArgs(attempt) {
+let tunnelVariantIdx = 0;
+function quickTunnelArgs() {
   const variants = [
     '--edge-ip-version auto --protocol http2',
     '--edge-ip-version 4 --protocol http2',
     '--edge-ip-version 4 --protocol quic',
   ];
-  const v = variants[(attempt - 1) % variants.length];
+  const v = variants[tunnelVariantIdx % variants.length];
   return `tunnel ${v} --no-autoupdate --logfile "${path.resolve(bootLogPath)}" --loglevel info --url http://localhost:${ARGO_PORT}`;
 }
 
@@ -766,11 +768,12 @@ async function extractDomains() {
     if (attempt === MAX_QUICK_TUNNEL_ATTEMPTS) break;
 
     console.log('re-running bot to obtain ArgoDomain');
+    tunnelVariantIdx++;
     await killBotProcess();
     fs.rmSync(bootLogPath, { force: true });   // 文件不存在也不会报错
     await new Promise((resolve) => setTimeout(resolve, 3000));
     try {
-      await exec(`nohup "${path.resolve(botPath)}" ${quickTunnelArgs(attempt + 1)} >"${path.resolve(bootErrPath)}" 2>&1 &`);
+      await exec(`nohup "${path.resolve(botPath)}" ${quickTunnelArgs()} >"${path.resolve(bootErrPath)}" 2>&1 &`);
       console.log(`${botName} is running`);
     } catch (error) {
       console.error(`Error executing command: ${error}`);
@@ -778,7 +781,16 @@ async function extractDomains() {
   }
 
   await printQuickTunnelDiagnostics();
-  console.error('Quick tunnel failed after all attempts. See diagnostics above.');
+  let lastLog = '';
+  try { lastLog = fs.readFileSync(bootLogPath, 'utf-8'); } catch (e) { }
+  const issued = parseQuickTunnelDomain(lastLog);
+  if (issued) {
+    console.error(`Domain ${issued} was issued but cloudflared never registered a connection with the Cloudflare edge (outbound port 7844 is probably blocked on this host). Nodes will be generated but will not work until the tunnel connects.`);
+    currentArgoDomain = issued;
+    await generateLinks(issued);
+  } else {
+    console.error('Quick tunnel failed after all attempts. See diagnostics above.');
+  }
 }
 
 // 获取isp信息
@@ -934,7 +946,7 @@ async function uploadNodes() {
 // 90s后删除相关文件
 function cleanFiles() {
   setTimeout(() => {
-    const filesToDelete = [bootLogPath, bootErrPath, configPath, listPath, certPath, keyPath]; // 二进制文件保留，供下次启动复用
+    const filesToDelete = [configPath, listPath, certPath, keyPath]; // boot.log/boot.err 保留，供 /status 页面排查 // 二进制文件保留，供下次启动复用
 
     if (process.platform === 'win32') {
       exec(`del /f /q ${filesToDelete.join(' ')} > nul 2>&1`, (error) => {
@@ -1072,6 +1084,7 @@ async function restartAll(reason) {
   await killProcessByName(botName);
   await new Promise((r) => setTimeout(r, 3000));
   fs.rmSync(bootLogPath, { force: true });
+  tunnelVariantIdx++;
   await prepareConfig();
   await downloadFilesAndRun(true);   // 二进制已缓存则直接复用；哪吒不重复启动
   await extractDomains();            // 临时隧道会得到新域名并刷新订阅
