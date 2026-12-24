@@ -1,5 +1,23 @@
 #!/usr/bin/env node
 
+// 读取 .env：部分平台(如 botkeep)的 Environment 页面只把变量写进 .env 文件，不会自动注入进程环境。
+// 已存在的系统环境变量优先，不会被 .env 覆盖。
+const ENV_LOADED = [];
+try {
+  const _fs = require('fs'), _path = require('path');
+  for (const envFile of [_path.join(process.cwd(), '.env'), _path.join(__dirname, '.env')]) {
+    if (!_fs.existsSync(envFile)) continue;
+    _fs.readFileSync(envFile, 'utf8').split(/\r?\n/).forEach((line) => {
+      if (/^\s*#/.test(line)) return;
+      const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+      if (!m) return;
+      let v = m[2];
+      if ((v.startsWith('"') && v.endsWith('"') && v.length >= 2) || (v.startsWith("'") && v.endsWith("'") && v.length >= 2)) v = v.slice(1, -1);
+      if (process.env[m[1]] === undefined) { process.env[m[1]] = v; ENV_LOADED.push(m[1]); }
+    });
+  }
+} catch (e) { /* 忽略 */ }
+
 const http = require("http");
 const https = require("https");
 const net = require("net");
@@ -1142,6 +1160,7 @@ function startWatchdog() {
 
 async function startserver() {
   try {
+    console.log(`Variables loaded from .env: ${ENV_LOADED.join(', ') || '(none)'}`);
     cleanupOldFiles();
     argoType();
     deleteNodes();
@@ -1218,6 +1237,7 @@ const server = http.createServer(async (req, res) => {
       probe = `${r === true ? 'OK' : r === false ? 'FAIL' : 'SKIPPED(dns)'} (${watchdogState.lastProbe})`;
     }
     const out = [
+      `build: v8 (.env loader + WS mode)`,
       `now: ${new Date().toISOString()}`,
       `uptime: ${Math.round(process.uptime())}s`,
       `mode: ${WS_MODE ? `WS direct via https://${WS_DOMAIN}` : 'Cloudflare tunnel'}`,
