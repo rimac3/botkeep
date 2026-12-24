@@ -39,6 +39,22 @@ if (!SHOW_LOG) {
   console.log = () => {};
   console.error = () => {};
 }
+// 内存日志缓冲：控制台看不到日志时，可通过 /status/<UUID> 页面查看最近日志
+const LOG_BUFFER = [];
+function pushLog(args) {
+  try {
+    const line = args.map(a => (a instanceof Error ? (a.stack || a.message) : (typeof a === 'string' ? a : JSON.stringify(a)))).join(' ');
+    if (line.length > 400) return; // 跳过超长内容(如订阅base64)
+    LOG_BUFFER.push(`${new Date().toISOString()} ${line}`);
+    if (LOG_BUFFER.length > 300) LOG_BUFFER.shift();
+  } catch (e) { }
+}
+{
+  const origLog = console.log.bind(console);
+  const origErr = console.error.bind(console);
+  console.log = (...a) => { pushLog(a); origLog(...a); };
+  console.error = (...a) => { pushLog(a); origErr(...a); };
+}
 function alwaysLog(msg) {
   process.stdout.write(msg + '\n');
 }
@@ -1031,12 +1047,16 @@ async function killProcessByName(name) {
 }
 
 // 检查隧道能否从公网访问。返回 true=正常, false=异常, null=无法判断(本机DNS/网络问题)
+const watchdogState = { restarts: 0, lastCheck: '', lastProbe: '', lastRestartReason: '', lastRestartAt: '' };
 async function checkTunnelReachable(domain) {
   try {
-    const res = await axios.get(`https://${domain}/`, { timeout: 10000, validateStatus: () => true });
-    // 530/1033等为 Cloudflare 报告隧道离线；502/504 表示隧道在但源站(xray)不通
-    return res.status < 520 && res.status !== 502 && res.status !== 504;
+    // 访问 ws 路径：xray 会返回 400 之类的普通响应；根路径 / 会被 xray 直接断开，导致 502，不能用来判断
+    const res = await axios.get(`https://${domain}/vless-argo`, { timeout: 10000, validateStatus: () => true });
+    watchdogState.lastProbe = `HTTP ${res.status}`;
+    // 只有 530(隧道离线，如 1033) 才算异常；502/504 说明隧道在线，xray 是否存活由进程检查负责
+    return res.status !== 530;
   } catch (e) {
+    watchdogState.lastProbe = `error ${e.code || e.message}`;
     if (['EAI_AGAIN', 'ENOTFOUND'].includes(e.code)) return null;
     return false;
   }
@@ -1045,6 +1065,9 @@ async function checkTunnelReachable(domain) {
 let watchdogBusy = false;
 async function restartAll(reason) {
   console.log(`[watchdog] ${reason}, restarting web and tunnel`);
+  watchdogState.restarts++;
+  watchdogState.lastRestartReason = reason;
+  watchdogState.lastRestartAt = new Date().toISOString();
   await killProcessByName(webName);
   await killProcessByName(botName);
   await new Promise((r) => setTimeout(r, 3000));
@@ -1059,6 +1082,7 @@ async function restartAll(reason) {
 async function watchdogTick() {
   if (watchdogBusy) return;
   watchdogBusy = true;
+  watchdogState.lastCheck = new Date().toISOString();
   try {
     const webAlive = await isProcessAlive(webName);
     const botAlive = await isProcessAlive(botName);
@@ -1135,6 +1159,38 @@ const server = http.createServer(async (req, res) => {
         res.end('Subscription content not yet available, please try again later.');
       }
     }
+    return;
+  }
+
+  // 状态页(用UUID作为路径密钥)：控制台没有日志时用来排查
+  if (urlPath === `/status/${UUID}`) {
+    const pids = (n) => { const r = findPids(n); return r === null ? 'unknown' : r.length; };
+    let probe = 'n/a';
+    if (currentArgoDomain) {
+      const r = await checkTunnelReachable(currentArgoDomain);
+      probe = `${r === true ? 'OK' : r === false ? 'FAIL' : 'SKIPPED(dns)'} (${watchdogState.lastProbe})`;
+    }
+    const out = [
+      `now: ${new Date().toISOString()}`,
+      `uptime: ${Math.round(process.uptime())}s`,
+      `tunnel domain: ${currentArgoDomain || '(none)'}`,
+      `live tunnel probe: ${probe}`,
+      `processes: web=${pids(webName)} tunnel=${pids(botName)}`,
+      `files: web=${fs.existsSync(webPath)} bot=${fs.existsSync(botPath)}`,
+      `watchdog: every ${WATCHDOG_INTERVAL_MIN}min, restarts=${watchdogState.restarts}, lastCheck=${watchdogState.lastCheck || '-'}, lastRestart=${watchdogState.lastRestartAt || '-'} (${watchdogState.lastRestartReason || '-'})`,
+      `CFIP=${CFIP}:${CFPORT}`,
+      '',
+      '--- recent logs ---',
+      LOG_BUFFER.slice(-150).join('\n'),
+      '',
+      '--- boot.log (tail) ---',
+      readTail(bootLogPath, 25) || '(empty or missing)',
+      '',
+      '--- boot.err (tail) ---',
+      readTail(bootErrPath, 25) || '(empty or missing)',
+    ].join('\n');
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(out);
     return;
   }
 
