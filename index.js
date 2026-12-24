@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 
 const http = require("http");
+const https = require("https");
+const net = require("net");
 const axios = require("axios");
 const os = require('os');
 const fs = require("fs");
@@ -31,6 +33,11 @@ const CFPORT = process.env.CFPORT || 443;                   // 节点优选域�
 const NAME = process.env.NAME || '';                        // 节点名称
 const CHAT_ID = process.env.CHAT_ID || '';                  // Telegram chat_id  两个变量不全不推送节点到TG 
 const BOT_TOKEN = process.env.BOT_TOKEN || '';              // Telegram bot_token 两个变量不全不推送节点到TG 
+// WS直连模式：不使用 Cloudflare 隧道，直接借用平台自带的 HTTPS 域名，由本程序把 WebSocket 转给 xray。
+// 适用于平台屏蔽了出站 7844 端口、cloudflared 连不上的情况。设置了固定隧道(ARGO_DOMAIN+ARGO_AUTH)时不启用；WS_DOMAIN 设为 off 可关闭。
+const WS_DOMAIN_RAW = process.env.WS_DOMAIN === undefined ? 'ppmxa6.bot-keep.xyz' : process.env.WS_DOMAIN;
+const WS_DOMAIN = /^(off|false|no)$/i.test(WS_DOMAIN_RAW) ? '' : WS_DOMAIN_RAW.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+const WS_MODE = !!WS_DOMAIN && !(ARGO_AUTH && ARGO_DOMAIN);
 const WATCHDOG_INTERVAL_MIN = Number(process.env.WATCHDOG_INTERVAL || 5); // 看门狗检查间隔(分钟)，0关闭
 const SHOW_LOG = !['false', 'disable', 'no'].includes((process.env.SHOW_LOG || 'true').toLowerCase()); // 是否显示日志输出，true/yes显示，false/disable/no屏蔽，默认显示
 
@@ -590,7 +597,7 @@ uuid: ${UUID}`;
   }
 
   // 运行cloud-fared
-  if (fs.existsSync(botPath)) {
+  if (!WS_MODE && fs.existsSync(botPath)) {
     let args;
 
     if (ARGO_AUTH.match(/^[A-Z0-9a-z=]{120,250}$/)) {
@@ -635,7 +642,7 @@ function getFilesForArchitecture(architecture) {
     }
   }
 
-  return baseFiles;
+  return WS_MODE ? baseFiles.filter(f => f.fileName !== botPath) : baseFiles;
 }
 
 // 获取固定隧道json
@@ -846,13 +853,15 @@ async function generateLinks(argoDomain) {
 
   return new Promise((resolve) => {
     setTimeout(() => {
-      const VMESS = { v: '2', ps: `${nodeName}`, add: CFIP, port: CFPORT, id: UUID, aid: '0', scy: 'auto', net: 'ws', type: 'none', host: argoDomain, path: '/vmess-argo?ed=2560', tls: 'tls', sni: argoDomain, alpn: '', fp: 'firefox' };
+      const nodeAddr = WS_MODE ? WS_DOMAIN : CFIP;
+      const nodePort = WS_MODE ? 443 : CFPORT;
+      const VMESS = { v: '2', ps: `${nodeName}`, add: nodeAddr, port: nodePort, id: UUID, aid: '0', scy: 'auto', net: 'ws', type: 'none', host: argoDomain, path: '/vmess-argo?ed=2560', tls: 'tls', sni: argoDomain, alpn: '', fp: 'firefox' };
       let subTxt = `
-vless://${UUID}@${CFIP}:${CFPORT}?encryption=none&security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=%2Fvless-argo%3Fed%3D2560#${nodeName}
+vless://${UUID}@${nodeAddr}:${nodePort}?encryption=none&security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=%2Fvless-argo%3Fed%3D2560#${nodeName}
 
 vmess://${Buffer.from(JSON.stringify(VMESS)).toString('base64')}
 
-trojan://${UUID}@${CFIP}:${CFPORT}?security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=%2Ftrojan-argo%3Fed%3D2560#${nodeName}
+trojan://${UUID}@${nodeAddr}:${nodePort}?security=tls&sni=${argoDomain}&fp=firefox&type=ws&host=${argoDomain}&path=%2Ftrojan-argo%3Fed%3D2560#${nodeName}
     `;
 
       // HY2_PORT是有效端口号时生成hysteria2节点
@@ -1087,7 +1096,7 @@ async function restartAll(reason) {
   tunnelVariantIdx++;
   await prepareConfig();
   await downloadFilesAndRun(true);   // 二进制已缓存则直接复用；哪吒不重复启动
-  await extractDomains();            // 临时隧道会得到新域名并刷新订阅
+  if (!WS_MODE) await extractDomains();   // 临时隧道会得到新域名并刷新订阅
   if (currentArgoDomain) console.log(`[watchdog] tunnel recovered: ${currentArgoDomain}`);
   else console.error('[watchdog] recovery failed, will retry at next check');
 }
@@ -1098,7 +1107,7 @@ async function watchdogTick() {
   watchdogState.lastCheck = new Date().toISOString();
   try {
     const webAlive = await isProcessAlive(webName);
-    const botAlive = await isProcessAlive(botName);
+    const botAlive = WS_MODE ? true : await isProcessAlive(botName);
     if (!webAlive || !botAlive) {
       await restartAll(`process down (web=${webAlive}, tunnel=${botAlive})`);
       return;
@@ -1107,6 +1116,7 @@ async function watchdogTick() {
       await restartAll('no tunnel domain yet');
       return;
     }
+    if (WS_MODE) return; // WS模式没有隧道，只检查进程
     let ok = await checkTunnelReachable(currentArgoDomain);
     if (ok === false) {
       await new Promise((r) => setTimeout(r, 20000)); // 复查一次，排除偶发抖动
@@ -1138,7 +1148,13 @@ async function startserver() {
 
     await prepareConfig();
     await downloadFilesAndRun();
-    await extractDomains();
+    if (WS_MODE) {
+      console.log(`WS mode: using https://${WS_DOMAIN} (cloudflared disabled)`);
+      currentArgoDomain = WS_DOMAIN;
+      await generateLinks(WS_DOMAIN);
+    } else {
+      await extractDomains();
+    }
     await sendTelegram();
     await AddVisitTask();
   } catch (error) {
@@ -1152,6 +1168,21 @@ async function startserver() {
 startserver().catch(error => {
   console.error('Unhandled error in startserver:', error);
 });
+
+// 从本机向自己的公网域名发起一次 WebSocket 握手，检查平台代理是否放行 Upgrade
+function wsSelfTest(domain) {
+  return new Promise((resolve) => {
+    const req = https.request({
+      host: domain, port: 443, path: '/vless-argo', method: 'GET', timeout: 10000,
+      headers: { Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': crypto.randomBytes(16).toString('base64') },
+    });
+    req.on('upgrade', (res, sock) => { sock.destroy(); resolve('OK (101 Switching Protocols)'); });
+    req.on('response', (res) => { res.resume(); resolve(`FAIL (HTTP ${res.statusCode}: platform proxy did not pass the WebSocket upgrade)`); });
+    req.on('timeout', () => { req.destroy(); resolve('FAIL (timeout)'); });
+    req.on('error', (e) => resolve(`ERROR (${e.code || e.message})`));
+    req.end();
+  });
+}
 
 // 创建 http 服务器
 const server = http.createServer(async (req, res) => {
@@ -1179,19 +1210,23 @@ const server = http.createServer(async (req, res) => {
   if (urlPath === `/status/${UUID}`) {
     const pids = (n) => { const r = findPids(n); return r === null ? 'unknown' : r.length; };
     let probe = 'n/a';
-    if (currentArgoDomain) {
+    let wsTest = '';
+    if (WS_MODE) {
+      wsTest = await wsSelfTest(WS_DOMAIN);
+    } else if (currentArgoDomain) {
       const r = await checkTunnelReachable(currentArgoDomain);
       probe = `${r === true ? 'OK' : r === false ? 'FAIL' : 'SKIPPED(dns)'} (${watchdogState.lastProbe})`;
     }
     const out = [
       `now: ${new Date().toISOString()}`,
       `uptime: ${Math.round(process.uptime())}s`,
-      `tunnel domain: ${currentArgoDomain || '(none)'}`,
-      `live tunnel probe: ${probe}`,
-      `processes: web=${pids(webName)} tunnel=${pids(botName)}`,
-      `files: web=${fs.existsSync(webPath)} bot=${fs.existsSync(botPath)}`,
+      `mode: ${WS_MODE ? `WS direct via https://${WS_DOMAIN}` : 'Cloudflare tunnel'}`,
+      WS_MODE ? `WebSocket self-test: ${wsTest}` : `tunnel domain: ${currentArgoDomain || '(none)'}`,
+      WS_MODE ? '' : `live tunnel probe: ${probe}`,
+      `processes: web=${pids(webName)}${WS_MODE ? '' : ` tunnel=${pids(botName)}`}`,
+      `files: web=${fs.existsSync(webPath)}${WS_MODE ? '' : ` bot=${fs.existsSync(botPath)}`}`,
       `watchdog: every ${WATCHDOG_INTERVAL_MIN}min, restarts=${watchdogState.restarts}, lastCheck=${watchdogState.lastCheck || '-'}, lastRestart=${watchdogState.lastRestartAt || '-'} (${watchdogState.lastRestartReason || '-'})`,
-      `CFIP=${CFIP}:${CFPORT}`,
+      WS_MODE ? `node address=${WS_DOMAIN}:443` : `CFIP=${CFIP}:${CFPORT}`,
       '',
       '--- recent logs ---',
       LOG_BUFFER.slice(-150).join('\n'),
@@ -1224,5 +1259,30 @@ const server = http.createServer(async (req, res) => {
   res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Not Found');
 });
+
+// WebSocket 转发：把平台反向代理送来的 ws 连接按路径转给本机 xray
+const WS_ROUTES = [['/vless-argo', 3002], ['/vmess-argo', 3003], ['/trojan-argo', 3004]];
+function handleUpgrade(req, socket, head) {
+  const urlPath = (req.url || '').split('?')[0];
+  const route = WS_ROUTES.find(([p]) => p === urlPath);
+  if (!route) { socket.destroy(); return; }
+  const upstream = net.connect(route[1], '127.0.0.1');
+  const closeBoth = () => { socket.destroy(); upstream.destroy(); };
+  socket.on('error', closeBoth);
+  upstream.on('error', closeBoth);
+  socket.on('close', closeBoth);
+  upstream.on('close', closeBoth);
+  socket.setNoDelay(true);
+  upstream.setNoDelay(true);
+  upstream.on('connect', () => {
+    let raw = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
+    for (let i = 0; i < req.rawHeaders.length; i += 2) raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+    upstream.write(raw + '\r\n');
+    if (head && head.length) upstream.write(head);
+    socket.pipe(upstream);
+    upstream.pipe(socket);
+  });
+}
+server.on('upgrade', handleUpgrade);
 
 server.listen(PORT, () => alwaysLog(`http server is running on ${PORT}!`));
