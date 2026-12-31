@@ -55,7 +55,15 @@ const BOT_TOKEN = process.env.BOT_TOKEN || '';              // Telegram bot_toke
 // 适用于平台屏蔽了出站 7844 端口、cloudflared 连不上的情况。设置了固定隧道(ARGO_DOMAIN+ARGO_AUTH)时不启用；WS_DOMAIN 设为 off 可关闭。
 const WS_DOMAIN_RAW = process.env.WS_DOMAIN === undefined ? 'ppmxa6.bot-keep.xyz' : process.env.WS_DOMAIN;
 const WS_DOMAIN = /^(off|false|no)$/i.test(WS_DOMAIN_RAW) ? '' : WS_DOMAIN_RAW.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-const WS_MODE = !!WS_DOMAIN && !(ARGO_AUTH && ARGO_DOMAIN);
+// CONNECT_MODE 选择连接方式：
+//   不设置：有固定隧道(ARGO_DOMAIN+ARGO_AUTH)则用固定隧道，否则用临时隧道；隧道连不上时自动改用WS直连
+//   ws / direct：直接用WS直连，不启动隧道
+//   argo / tunnel：只用隧道，连不上也不切换到直连
+const CONNECT_MODE = (process.env.CONNECT_MODE || '').trim().toLowerCase();
+const FORCE_WS = ['ws', 'direct'].includes(CONNECT_MODE);
+const FORCE_ARGO = ['argo', 'tunnel'].includes(CONNECT_MODE);
+let WS_MODE = FORCE_WS && !!WS_DOMAIN;   // 运行中若隧道失败，会被改为 true
+let fallbackReason = '';
 const WATCHDOG_INTERVAL_MIN = Number(process.env.WATCHDOG_INTERVAL || 5); // 看门狗检查间隔(分钟)，0关闭
 const SHOW_LOG = !['false', 'disable', 'no'].includes((process.env.SHOW_LOG || 'true').toLowerCase()); // 是否显示日志输出，true/yes显示，false/disable/no屏蔽，默认显示
 
@@ -706,17 +714,26 @@ function readTail(file, lines = 15) {
 }
 
 // 等待日志里出现真正的临时域名
-async function waitForQuickTunnelLog(timeoutMs = 40000) {
-  const deadline = Date.now() + timeoutMs;
+function readTunnelLogs() {
+  let out = '';
+  for (const f of [bootLogPath, bootErrPath]) {
+    try { out += fs.readFileSync(f, 'utf-8') + '\n'; } catch (e) { /* 文件可能还没创建 */ }
+  }
+  return out;
+}
+
+// 等待隧道真正连上 Cloudflare 边缘（日志出现 Registered tunnel connection）。
+// needDomain=true 时(临时隧道)还要求日志里有域名。
+// cloudflared 自检报告 TCP 和 QUIC 都不通(hard_fail)时，只再多等20秒就放弃。
+async function waitForTunnel(timeoutMs = 40000, needDomain = true) {
+  let deadline = Date.now() + timeoutMs;
+  let hardFailSeen = false;
   while (Date.now() < deadline) {
-    try {
-      if (fs.existsSync(bootLogPath)) {
-        const content = fs.readFileSync(bootLogPath, 'utf-8');
-        // cloudflared 先打印域名，之后才连接 Cloudflare 边缘；出现 Registered tunnel connection 才代表隧道真正可用
-        if (parseQuickTunnelDomain(content) && /Registered tunnel connection/i.test(content)) return content;
-      }
-    } catch (error) {
-      // 日志文件可能仍在创建中
+    const content = readTunnelLogs();
+    if (/Registered tunnel connection/i.test(content) && (!needDomain || parseQuickTunnelDomain(content))) return content;
+    if (!hardFailSeen && /hard_fail["':= ]+true/i.test(content)) {
+      hardFailSeen = true;
+      deadline = Math.min(deadline, Date.now() + 20000);
     }
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
@@ -763,34 +780,51 @@ async function printQuickTunnelDiagnostics() {
 
 const MAX_QUICK_TUNNEL_ATTEMPTS = 3;
 let currentArgoDomain = '';
+let lastIssuedDomain = '';
 
-// 获取临时隧道domain
+// 等隧道连上并生成订阅。成功返回 true，失败返回 false（由调用方决定是否改用直连）
 async function extractDomains() {
+  lastIssuedDomain = '';
+
   if (ARGO_AUTH && ARGO_DOMAIN) {
     console.log('ARGO_DOMAIN:', ARGO_DOMAIN);
-    currentArgoDomain = ARGO_DOMAIN;
-    await generateLinks(ARGO_DOMAIN);
-    return;
+    if (!fs.existsSync(botPath)) {
+      console.error('cloudflared binary was not downloaded (network/DNS problem). Fixed tunnel cannot start.');
+      return false;
+    }
+    const content = await waitForTunnel(60000, false);
+    if (content) {
+      currentArgoDomain = ARGO_DOMAIN;
+      await generateLinks(ARGO_DOMAIN);
+      return true;
+    }
+    await printQuickTunnelDiagnostics();
+    console.error('Fixed tunnel did not connect to the Cloudflare edge.');
+    return false;
   }
 
-  if (!ARGO_AUTH || !ARGO_DOMAIN) currentArgoDomain = '';
+  currentArgoDomain = '';
   if (!fs.existsSync(botPath)) {
-    console.error('cloudflared binary was not downloaded (network/DNS problem, see "Download ... failed" above). Quick tunnel cannot start; restart later.');
-    return;
+    console.error('cloudflared binary was not downloaded (network/DNS problem, see "Download ... failed" above). Quick tunnel cannot start.');
+    return false;
   }
 
   for (let attempt = 1; attempt <= MAX_QUICK_TUNNEL_ATTEMPTS; attempt++) {
-    const content = await waitForQuickTunnelLog();
+    const content = await waitForTunnel();
     const domain = parseQuickTunnelDomain(content);
     if (domain) {
       console.log('ArgoDomain:', domain);
       currentArgoDomain = domain;
       await generateLinks(domain);
-      return;
+      return true;
     }
 
+    const blocked = /hard_fail["':= ]+true/i.test(readTunnelLogs());
     console.log(`ArgoDomain not found (attempt ${attempt}/${MAX_QUICK_TUNNEL_ATTEMPTS})`);
-    if (attempt === MAX_QUICK_TUNNEL_ATTEMPTS) break;
+    if (attempt === MAX_QUICK_TUNNEL_ATTEMPTS || blocked) {
+      if (blocked) console.log('cloudflared precheck: TCP/QUIC 7844 both blocked, not retrying');
+      break;
+    }
 
     console.log('re-running bot to obtain ArgoDomain');
     tunnelVariantIdx++;
@@ -806,16 +840,39 @@ async function extractDomains() {
   }
 
   await printQuickTunnelDiagnostics();
-  let lastLog = '';
-  try { lastLog = fs.readFileSync(bootLogPath, 'utf-8'); } catch (e) { }
-  const issued = parseQuickTunnelDomain(lastLog);
-  if (issued) {
-    console.error(`Domain ${issued} was issued but cloudflared never registered a connection with the Cloudflare edge (outbound port 7844 is probably blocked on this host). Nodes will be generated but will not work until the tunnel connects.`);
-    currentArgoDomain = issued;
-    await generateLinks(issued);
-  } else {
-    console.error('Quick tunnel failed after all attempts. See diagnostics above.');
+  lastIssuedDomain = parseQuickTunnelDomain(readTunnelLogs()) || '';
+  console.error('Quick tunnel did not connect to the Cloudflare edge (outbound port 7844 is probably blocked on this host).');
+  return false;
+}
+
+// 隧道没通时的收尾：自动模式改用WS直连；强制 argo 模式则保持旧行为(仍生成订阅)
+async function finishTunnelStartup(ok) {
+  if (ok) return true;
+  if (!FORCE_ARGO && WS_DOMAIN) {
+    return await fallbackToWs('cloudflared could not connect to Cloudflare');
   }
+  const d = (ARGO_AUTH && ARGO_DOMAIN) ? ARGO_DOMAIN : lastIssuedDomain;
+  if (d) {
+    console.error(`Generating nodes with ${d} anyway; they will not work until the tunnel connects.`);
+    currentArgoDomain = d;
+    await generateLinks(d);
+  }
+  return false;
+}
+
+async function fallbackToWs(reason) {
+  console.log(`Tunnel unavailable (${reason}); switching to WS direct via https://${WS_DOMAIN}`);
+  fallbackReason = reason;
+  await killProcessByName(botName);
+  WS_MODE = true;
+  currentArgoDomain = WS_DOMAIN;
+  // 下载阶段失败时 xray 可能还没启动，确保它在运行
+  if (!(await isProcessAlive(webName))) {
+    await prepareConfig();
+    await downloadFilesAndRun(true);
+  }
+  await generateLinks(WS_DOMAIN);
+  return true;
 }
 
 // 获取isp信息
@@ -1114,8 +1171,9 @@ async function restartAll(reason) {
   tunnelVariantIdx++;
   await prepareConfig();
   await downloadFilesAndRun(true);   // 二进制已缓存则直接复用；哪吒不重复启动
-  if (!WS_MODE) await extractDomains();   // 临时隧道会得到新域名并刷新订阅
-  if (currentArgoDomain) console.log(`[watchdog] tunnel recovered: ${currentArgoDomain}`);
+  if (!WS_MODE) await finishTunnelStartup(await extractDomains());   // 临时隧道会得到新域名并刷新订阅；连不上则改用直连
+  if (WS_MODE) console.log(`[watchdog] now using ws direct via https://${WS_DOMAIN}`);
+  else if (currentArgoDomain) console.log(`[watchdog] tunnel recovered: ${currentArgoDomain}`);
   else console.error('[watchdog] recovery failed, will retry at next check');
 }
 
@@ -1161,8 +1219,12 @@ function startWatchdog() {
 async function startserver() {
   try {
     console.log(`Variables loaded from .env: ${ENV_LOADED.join(', ') || '(none)'}`);
+    if (CONNECT_MODE && !FORCE_WS && !FORCE_ARGO) console.log(`Unknown CONNECT_MODE "${CONNECT_MODE}", use ws or argo. Falling back to automatic selection.`);
+    if (FORCE_WS && !WS_DOMAIN) console.log('CONNECT_MODE=ws needs WS_DOMAIN (your platform https domain), falling back to Cloudflare tunnel.');
+    const fixedTunnel = !!(ARGO_AUTH && ARGO_DOMAIN);
+    console.log(`Connect mode: ${WS_MODE ? `ws direct via https://${WS_DOMAIN}` : `${fixedTunnel ? 'fixed' : 'quick'} Cloudflare tunnel${!FORCE_ARGO && WS_DOMAIN ? `, falls back to ws direct via https://${WS_DOMAIN} if it cannot connect` : ''}`}${CONNECT_MODE ? ` (CONNECT_MODE=${CONNECT_MODE})` : ''}`);
     cleanupOldFiles();
-    argoType();
+    if (!WS_MODE) argoType();
     deleteNodes();
 
     await prepareConfig();
@@ -1172,7 +1234,7 @@ async function startserver() {
       currentArgoDomain = WS_DOMAIN;
       await generateLinks(WS_DOMAIN);
     } else {
-      await extractDomains();
+      await finishTunnelStartup(await extractDomains());
     }
     await sendTelegram();
     await AddVisitTask();
@@ -1237,10 +1299,10 @@ const server = http.createServer(async (req, res) => {
       probe = `${r === true ? 'OK' : r === false ? 'FAIL' : 'SKIPPED(dns)'} (${watchdogState.lastProbe})`;
     }
     const out = [
-      `build: v8 (.env loader + WS mode)`,
+      `build: v10 (auto fallback to WS)`,
       `now: ${new Date().toISOString()}`,
       `uptime: ${Math.round(process.uptime())}s`,
-      `mode: ${WS_MODE ? `WS direct via https://${WS_DOMAIN}` : 'Cloudflare tunnel'}`,
+      `mode: ${WS_MODE ? `WS direct via https://${WS_DOMAIN}` : 'Cloudflare tunnel'}${fallbackReason ? ` (fell back: ${fallbackReason})` : ''}${CONNECT_MODE ? ` [CONNECT_MODE=${CONNECT_MODE}]` : ''}`,
       WS_MODE ? `WebSocket self-test: ${wsTest}` : `tunnel domain: ${currentArgoDomain || '(none)'}`,
       WS_MODE ? '' : `live tunnel probe: ${probe}`,
       `processes: web=${pids(webName)}${WS_MODE ? '' : ` tunnel=${pids(botName)}`}`,
